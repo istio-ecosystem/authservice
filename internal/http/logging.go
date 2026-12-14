@@ -17,6 +17,7 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -40,10 +41,32 @@ func (l LoggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	res, err := l.Delegate.RoundTrip(req)
 	fields = append(fields, "duration_ms", float64(time.Since(start))/float64(time.Millisecond))
 	if err != nil {
-		err = internal.LogRequestError(req.Context(), log, "HTTP request failed", err, fields...)
+		err = internal.LogRequestError(requestContext(req), log, "HTTP request failed", err, fields...)
 	} else {
 		log.Debug("HTTP response", append(fields, "status", res.StatusCode)...)
 	}
 
 	return res, err
+}
+
+// requestContext returns a context that is done if the request was aborted by its caller.
+//
+// When http.Client.Timeout is set and the transport is not a known one (such as this round tripper),
+// the client aborts the request by closing Request.Cancel. Its context deadline is enforced by a separate
+// timer, so the request context may not be done yet when the error is returned. In that case the client
+// also replaces the error with a plain timeout error, which drops any "already logged" marker. The caller then
+// logs the failure again. Treat a closed Request.Cancel as a canceled context so it is logged only once.
+func requestContext(req *http.Request) context.Context {
+	ctx := req.Context()
+	if ctx.Err() != nil {
+		return ctx
+	}
+	select {
+	case <-req.Cancel: //nolint: staticcheck // set by http.Client to enforce Client.Timeout
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return canceled
+	default:
+		return ctx
+	}
 }
