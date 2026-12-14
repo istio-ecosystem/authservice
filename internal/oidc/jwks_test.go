@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,13 +30,9 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/stretchr/testify/require"
-	"github.com/tetratelabs/run"
-	"github.com/tetratelabs/telemetry"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	configv1 "github.com/istio-ecosystem/authservice/config/gen/go/v1"
-	mockv1 "github.com/istio-ecosystem/authservice/config/gen/go/v1/mock"
 	oidcv1 "github.com/istio-ecosystem/authservice/config/gen/go/v1/oidc"
 	inthttp "github.com/istio-ecosystem/authservice/internal/http"
 )
@@ -82,11 +79,10 @@ var (
 
 func TestStaticJWKSProvider(t *testing.T) {
 	tlsPool := inthttp.NewTLSConfigPool(noopWatcher{})
-	cfg := &configv1.Config{}
 
 	t.Run("invalid", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		cache := NewJWKSProvider(cfg, tlsPool)
+		cache := NewJWKSProvider(tlsPool)
 		go func() { require.NoError(t, cache.ServeContext(ctx)) }()
 		t.Cleanup(cancel)
 
@@ -101,7 +97,7 @@ func TestStaticJWKSProvider(t *testing.T) {
 
 	t.Run("single-key", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		cache := NewJWKSProvider(cfg, tlsPool)
+		cache := NewJWKSProvider(tlsPool)
 		go func() { require.NoError(t, cache.ServeContext(ctx)) }()
 		t.Cleanup(cancel)
 
@@ -123,7 +119,7 @@ func TestStaticJWKSProvider(t *testing.T) {
 
 	t.Run("multiple-keys", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		cache := NewJWKSProvider(cfg, tlsPool)
+		cache := NewJWKSProvider(tlsPool)
 		go func() { require.NoError(t, cache.ServeContext(ctx)) }()
 		t.Cleanup(cancel)
 
@@ -156,30 +152,14 @@ func TestDynamicJWKSProvider(t *testing.T) {
 		jwks = newKeySet(t, pub)
 
 		tlsPool  = inthttp.NewTLSConfigPool(noopWatcher{})
-		newCache = func(_ *testing.T, oidc *oidcv1.OIDCConfig) JWKSProvider {
-			cfg := &configv1.Config{
-				Chains: []*configv1.FilterChain{
-					{
-						Filters: []*configv1.Filter{
-							{Type: &configv1.Filter_Mock{Mock: &mockv1.MockConfig{}}},
-							{Type: &configv1.Filter_Oidc{Oidc: oidc}},
-						},
-					},
-				},
-			}
-
-			cache := NewJWKSProvider(cfg, tlsPool)
-			g := run.Group{Logger: telemetry.NoopLogger()}
-			g.Register(cache)
-			go func() { _ = g.Run() }()
-
-			// Block until the cache is initialized
-			<-cache.started
+		newCache = func(t *testing.T) *DefaultJWKSProvider {
+			cache := NewJWKSProvider(tlsPool)
+			go func() { _ = cache.ServeContext(t.Context()) }()
 			return cache
 		}
 	)
 
-	t.Run("invalid url", func(t *testing.T) {
+	t.Run("failed initial fetch is retried on the next lookup", func(t *testing.T) {
 		server := newTestServer(t, jwks)
 		config := &oidcv1.OIDCConfig{
 			JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
@@ -188,12 +168,49 @@ func TestDynamicJWKSProvider(t *testing.T) {
 				},
 			},
 		}
-		cache := newCache(t, config)
+		cache := newCache(t)
 
-		_, err := cache.Get(t.Context(), config)
+		for i := int32(1); i <= 2; i++ {
+			_, err := cache.Get(t.Context(), config)
+			require.ErrorIs(t, err, ErrJWKSFetch)
+			require.Equal(t, i, atomic.LoadInt32(server.requestCount))
+		}
+	})
 
-		require.ErrorIs(t, err, ErrJWKSFetch)
-		require.Equal(t, int32(1), atomic.LoadInt32(server.requestCount)) // The attempt to load the JWKS is made, but fails
+	t.Run("canceling a caller leaves the shared fetch running", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			_ = json.NewEncoder(w).Encode(jwks)
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cache := newCache(t)
+		config := &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
+			JwksFetcher: &oidcv1.OIDCConfig_JwksFetcherConfig{JwksUri: server.URL},
+		}}
+		done := make(chan error, 1)
+		go func() { _, err := cache.Get(ctx, config); done <- err }()
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("JWKS fetch did not start")
+		}
+		err := <-done
+		close(release)
+		require.ErrorIs(t, err, context.Canceled)
+		keys, err := cache.Get(t.Context(), config)
+		require.NoError(t, err)
+		require.Equal(t, jwks, keys)
+		require.Equal(t, int32(1), calls.Load())
 	})
 
 	t.Run("cache load", func(t *testing.T) {
@@ -207,7 +224,7 @@ func TestDynamicJWKSProvider(t *testing.T) {
 			},
 			SkipVerifyPeerCert: structpb.NewBoolValue(true),
 		}
-		cache := newCache(t, config)
+		cache := newCache(t)
 
 		keys, err := cache.Get(t.Context(), config)
 		require.NoError(t, err)
@@ -225,13 +242,51 @@ func TestDynamicJWKSProvider(t *testing.T) {
 				},
 			},
 		}
-		cache := newCache(t, config)
+		cache := newCache(t)
 
 		for i := 0; i < 5; i++ {
 			keys, err := cache.Get(t.Context(), config)
 			require.NoError(t, err)
 			require.Equal(t, jwks, keys)
 			require.Equal(t, int32(1), atomic.LoadInt32(server.requestCount)) // Cached results after the first request
+		}
+	})
+
+	t.Run("failed refresh retains cached keys until the next interval", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch calls.Add(1) {
+			case 1:
+				_ = json.NewEncoder(w).Encode(jwks)
+				return
+			case 2:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		}))
+		defer server.Close()
+		config := &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
+			JwksFetcher: &oidcv1.OIDCConfig_JwksFetcherConfig{JwksUri: server.URL},
+		}}
+		var now time.Time
+		cache := newCache(t)
+		cache.clock.NowFn = func() time.Time { return now }
+		for _, tc := range []struct {
+			elapsed  time.Duration
+			requests int32
+			keys     int
+		}{
+			{0, 1, 1},
+			{19 * time.Minute, 1, 1},
+			{20 * time.Minute, 2, 1},
+			{21 * time.Minute, 2, 1},
+			{40 * time.Minute, 3, 0},
+		} {
+			now = time.Unix(0, 0).Add(tc.elapsed)
+			keys, err := cache.Get(t.Context(), config)
+			require.NoError(t, err)
+			require.Equal(t, tc.requests, calls.Load(), tc.elapsed)
+			require.Equal(t, tc.keys, keys.Len(), tc.elapsed)
 		}
 	})
 
@@ -245,17 +300,32 @@ func TestDynamicJWKSProvider(t *testing.T) {
 				},
 			},
 		}
-		cache := newCache(t, config)
+		cache := newCache(t)
 
-		// Load the entry in the cache and remove it to let the background refresher refresh it
-		_, err := cache.Get(t.Context(), config)
+		keys, err := cache.Get(t.Context(), config)
 		require.NoError(t, err)
+		require.Equal(t, 1, keys.Len())
 		require.NoError(t, jwks.RemoveKey(pub))
 
-		// Wait for the refresh period and check that the JWKS has been refreshed
-		require.Eventually(t, func() bool {
-			return atomic.LoadInt32(server.requestCount) > 1
-		}, 3*time.Second, 1*time.Second)
+		// Expiration alone must not trigger an HTTP request.
+		require.Never(t, func() bool {
+			return atomic.LoadInt32(server.requestCount) != 1
+		}, 2200*time.Millisecond, 50*time.Millisecond)
+
+		results := make(chan error, 10)
+		for range cap(results) {
+			go func() {
+				keys, err := cache.Get(t.Context(), config)
+				if err == nil && keys.Len() != 0 {
+					err = errors.New("expected refreshed JWKS")
+				}
+				results <- err
+			}()
+		}
+		for range cap(results) {
+			require.NoError(t, <-results)
+		}
+		require.Equal(t, int32(2), atomic.LoadInt32(server.requestCount))
 	})
 }
 
@@ -320,7 +390,7 @@ func TestJWKSFetchStopsWithService(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	provider := NewJWKSProvider(&configv1.Config{}, inthttp.NewTLSConfigPool(noopWatcher{}))
+	provider := NewJWKSProvider(inthttp.NewTLSConfigPool(noopWatcher{}))
 	serviceDone := make(chan error, 1)
 	go func() { serviceDone <- provider.ServeContext(ctx) }()
 	cfg := &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
@@ -352,7 +422,7 @@ func TestJWKSCacheRespectsRequestTimeout(t *testing.T) {
 	server := newTestServer(t, newKeySet(t, newKey(t)))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	provider := NewJWKSProvider(&configv1.Config{}, inthttp.NewTLSConfigPool(noopWatcher{}))
+	provider := NewJWKSProvider(inthttp.NewTLSConfigPool(noopWatcher{}))
 	go func() { _ = provider.ServeContext(ctx) }()
 
 	cfg := &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
@@ -370,7 +440,7 @@ func TestJWKSCacheRespectsRequestTimeout(t *testing.T) {
 func TestJWKSWaitForStartupCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	provider := NewJWKSProvider(&configv1.Config{}, nil)
+	provider := NewJWKSProvider(nil)
 	_, err := provider.Get(ctx, &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
 		JwksFetcher: &oidcv1.OIDCConfig_JwksFetcherConfig{JwksUri: "https://example.com/jwks"},
 	}})

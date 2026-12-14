@@ -46,9 +46,8 @@ type WellKnownConfig struct {
 }
 
 var (
-	// wellKnownConfigs is a map of issuer URL to the OIDC well-known configuration
-	// It is used to cache well-known configurations as they usually don't change. URLs are usually stable, and the only
-	// things that are subject to change are the signing keys, but those are already watched periodically by the JWKS fetcher.
+	// wellKnownConfigs caches discovery documents by issuer URL. The JWKS
+	// provider refreshes signing keys independently on demand.
 	wellKnownConfigs   = make(map[string]WellKnownConfig)
 	wellKnownConfigsMu sync.RWMutex
 )

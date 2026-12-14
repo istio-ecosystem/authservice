@@ -23,12 +23,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lestrrat-go/httprc"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/tetratelabs/run"
 	"github.com/tetratelabs/telemetry"
 
-	configv1 "github.com/istio-ecosystem/authservice/config/gen/go/v1"
 	oidcv1 "github.com/istio-ecosystem/authservice/config/gen/go/v1/oidc"
 	"github.com/istio-ecosystem/authservice/internal"
 	inthttp "github.com/istio-ecosystem/authservice/internal/http"
@@ -55,22 +53,21 @@ type JWKSProvider interface {
 // DefaultJWKSProvider provides a JWKS set
 type DefaultJWKSProvider struct {
 	log            telemetry.Logger
+	clock          Clock
 	cacheMu        sync.Mutex
-	cacheByTimeout map[time.Duration]*jwk.Cache
-	config         *configv1.Config
+	cache          map[jwksCacheKey]*jwksEntry
 	tlsPool        inthttp.TLSConfigPool
 	started        chan struct{}
 	serviceContext context.Context
 }
 
 // NewJWKSProvider returns a new JWKSProvider.
-func NewJWKSProvider(cfg *configv1.Config, tlsPool inthttp.TLSConfigPool) *DefaultJWKSProvider {
+func NewJWKSProvider(tlsPool inthttp.TLSConfigPool) *DefaultJWKSProvider {
 	return &DefaultJWKSProvider{
-		log:            internal.Logger(internal.JWKS),
-		cacheByTimeout: make(map[time.Duration]*jwk.Cache),
-		config:         cfg,
-		tlsPool:        tlsPool,
-		started:        make(chan struct{}),
+		log:     internal.Logger(internal.JWKS),
+		cache:   make(map[jwksCacheKey]*jwksEntry),
+		tlsPool: tlsPool,
+		started: make(chan struct{}),
 	}
 }
 
@@ -84,32 +81,19 @@ func (j *DefaultJWKSProvider) ServeContext(ctx context.Context) error {
 	return nil
 }
 
-// A cache entry stores its HTTP client by URI. Separate caches let filters
-// sharing a JWKS URI use different request timeouts.
-func (j *DefaultJWKSProvider) cacheForTimeout(timeout time.Duration) *jwk.Cache {
-	j.cacheMu.Lock()
-	defer j.cacheMu.Unlock()
-	if cache := j.cacheByTimeout[timeout]; cache != nil {
-		return cache
-	}
-	errSink := httprc.ErrSinkFunc(func(err error) {
-		log := j.log.With("operation", "jwks_refresh")
-		var refresh *httprc.RefreshError
-		if errors.As(err, &refresh) {
-			if endpoint, parseErr := url.Parse(refresh.URL); parseErr == nil {
-				log = log.With("dependency", endpoint.Host)
-			}
-			err = refresh.Err
-		}
-		_ = internal.LogRequestError(j.serviceContext, log, "JWKS auto refresh failed", err)
-	})
-	cache := jwk.NewCache(j.serviceContext,
-		jwk.WithErrSink(errSink),
-		jwk.WithRefreshWindow(getRefreshWindow(j.config)),
-	)
+type jwksCacheKey struct {
+	uri, proxy, ca, caFile       string
+	timeout, interval, caRefresh time.Duration
+	skipVerify                   bool
+}
 
-	j.cacheByTimeout[timeout] = cache
-	return cache
+// Each fetch publishes its result to all waiting requests by closing ready.
+type jwksEntry struct {
+	client  *http.Client
+	ready   chan struct{}
+	keys    jwk.Set
+	err     error
+	expires time.Time
 }
 
 // Get the JWKS for the given OIDC configuration
@@ -120,68 +104,108 @@ func (j *DefaultJWKSProvider) Get(ctx context.Context, config *oidcv1.OIDCConfig
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		// The cache worker can stop before replying to a lookup during shutdown.
-		// Let either the caller or the service release the waiting lookup.
-		fetchContext, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(j.serviceContext, cancel)
-		defer stop()
-		defer cancel()
-		return j.fetchDynamic(fetchContext, config)
+		return j.fetchDynamic(ctx, config)
 	}
 	return j.fetchStatic(config.GetJwks())
 }
 
-// fetchDynamic fetches the JWKS from the given URI. If the JWKS URI is already know, the JWKS will be returned from
-// the cache. Otherwise, the JWKS will be fetched from the URI and the cache will be configured to periodically
-// refresh the JWKS.
 func (j *DefaultJWKSProvider) fetchDynamic(ctx context.Context, config *oidcv1.OIDCConfig) (jwk.Set, error) {
-	log := j.log.Context(ctx)
-	jwksConfig := config.GetJwksFetcher()
+	fetcher := config.GetJwksFetcher()
+	key := jwksCacheKey{
+		uri:        fetcher.JwksUri,
+		interval:   time.Duration(fetcher.PeriodicFetchIntervalSec) * time.Second,
+		timeout:    inthttp.IDPRequestTimeout(config),
+		proxy:      config.GetProxyUri(),
+		ca:         config.GetTrustedCertificateAuthority(),
+		caFile:     config.GetTrustedCertificateAuthorityFile(),
+		caRefresh:  config.GetTrustedCertificateAuthorityRefreshInterval().AsDuration(),
+		skipVerify: internal.BoolStrValue(config.GetSkipVerifyPeerCert()),
+	}
+	if key.interval == 0 {
+		key.interval = DefaultFetchInterval
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entry, err := j.lookup(key, config)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-j.serviceContext.Done():
+		return nil, j.serviceContext.Err()
+	case <-entry.ready:
+		return entry.keys, entry.err
+	}
+}
 
-	cache := j.cacheForTimeout(inthttp.IDPRequestTimeout(config))
-	if !cache.IsRegistered(jwksConfig.JwksUri) {
+func (j *DefaultJWKSProvider) lookup(key jwksCacheKey, config *oidcv1.OIDCConfig) (*jwksEntry, error) {
+	j.cacheMu.Lock()
+	defer j.cacheMu.Unlock()
+
+	prev := j.cache[key]
+	if prev != nil {
+		select {
+		case <-prev.ready:
+			if j.clock.Now().Before(prev.expires) {
+				return prev, nil
+			}
+		default:
+			return prev, nil
+		}
+	}
+
+	entry := &jwksEntry{ready: make(chan struct{})}
+	if prev != nil {
+		entry.client, entry.keys = prev.client, prev.keys
+	} else {
 		client, err := inthttp.NewHTTPClient(config, j.tlsPool, internal.Logger(internal.IDP))
 		if err != nil {
 			return nil, err
 		}
-
-		refreshInterval := time.Duration(jwksConfig.PeriodicFetchIntervalSec) * time.Second
-		if refreshInterval == 0 {
-			refreshInterval = DefaultFetchInterval
-		}
-
-		log.Info("configuring JWKS auto refresh", "interval", refreshInterval, "skip_verify", config.GetSkipVerifyPeerCert())
-
-		if err = cache.Register(jwksConfig.JwksUri,
-			jwk.WithHTTPClient(jwksHTTPClient{client: client, ctx: j.serviceContext}),
-			jwk.WithRefreshInterval(refreshInterval),
-		); err != nil {
-			return nil, fmt.Errorf("error registering JWKS: %w", err)
-		}
+		entry.client = client
 	}
-
-	log.Debug("fetching JWKS")
-
-	jwks, err := cache.Get(ctx, jwksConfig.JwksUri)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrJWKSFetch, err)
-	}
-	return jwks, nil
+	j.cache[key] = entry
+	go j.refresh(key, entry)
+	return entry, nil
 }
 
-// jwksHTTPClient supplies the service context to the cache library's Get calls.
-// Shared fetches can outlive one caller, but must stop when the service stops.
-type jwksHTTPClient struct {
-	client *http.Client
-	ctx    context.Context
+func (j *DefaultJWKSProvider) refresh(key jwksCacheKey, entry *jwksEntry) {
+	defer close(entry.ready)
+	keys, err := fetchJWKS(j.serviceContext, entry.client, key.uri)
+	if err == nil {
+		entry.keys = keys
+	} else if entry.keys == nil {
+		entry.err = fmt.Errorf("%w: %w", ErrJWKSFetch, err)
+		return
+	} else {
+		// Retain the last successful set and retry on demand after the interval.
+		log := j.log.With("operation", "jwks_refresh")
+		if endpoint, parseErr := url.Parse(key.uri); parseErr == nil {
+			log = log.With("dependency", endpoint.Host)
+		}
+		_ = internal.LogRequestError(j.serviceContext, log, "JWKS refresh failed", err)
+	}
+	entry.expires = j.clock.Now().Add(key.interval)
 }
 
-func (c jwksHTTPClient) Get(uri string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, uri, nil)
+// A shared fetch can outlive an individual caller, but stops with the service.
+func fetchJWKS(ctx context.Context, client *http.Client, uri string) (jwk.Set, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
 		return nil, err
 	}
-	return c.client.Do(req)
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected JWKS response status %d", res.StatusCode)
+	}
+	return jwk.ParseReader(res.Body)
 }
 
 // fetchStatic parses the given raw JWKS document.
@@ -193,26 +217,4 @@ func (j *DefaultJWKSProvider) fetchStatic(raw string) (jwk.Set, error) {
 		return nil, fmt.Errorf("%w: %w", ErrJWKSParse, err)
 	}
 	return jwks, nil
-}
-
-// getRefreshWindow returns the smallest refresh window for all the OIDC configurations.
-// This is needed because the cache needs to be initialized with a default window small enough to
-// accommodate all the configured intervals.
-func getRefreshWindow(cfg *configv1.Config) time.Duration {
-	refreshWindow := DefaultFetchInterval
-
-	for _, fc := range cfg.Chains {
-		for _, f := range fc.Filters {
-			if f.GetOidc() == nil {
-				continue
-			}
-
-			interval := time.Duration(f.GetOidc().GetJwksFetcher().GetPeriodicFetchIntervalSec()) * time.Second
-			if interval > 0 && interval < refreshWindow {
-				refreshWindow = interval
-			}
-		}
-	}
-
-	return refreshWindow
 }

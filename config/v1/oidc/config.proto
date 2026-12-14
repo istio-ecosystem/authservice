@@ -148,15 +148,15 @@ message OIDCConfig {
   // Required.
   string callback_uri = 3 [(validate.rules).string.min_len = 1];
 
-  // This message defines a setting to allow asynchronous retrieval and update of the JWK for
-  // JWT validation at regular intervals.
+  // Keys are fetched on the first JWT validation and refreshed on the first
+  // validation after the cache expires.
   message JwksFetcherConfig {
     // Request URI that has the JWKs.
     // Required if `configuration_uri` is not set.
     string jwks_uri = 1;
 
-    // Request interval to check whether new JWKs are available. If not specified,
-    // default to 1200 seconds, 20min.
+    // Cache lifetime in seconds (default 1200). The first request that needs keys
+    // after expiry refreshes them. No requests are sent while idle.
     // Optional.
     uint32 periodic_fetch_interval_sec = 2;
 
@@ -178,7 +178,7 @@ message OIDCConfig {
     // Used during token verification.
     string jwks = 4;
 
-    // Configuration to allow JWKs to be retrieved and updated asynchronously at regular intervals.
+    // Fetch and cache JWKs on demand for JWT validation.
     JwksFetcherConfig jwks_fetcher = 17;
   }
 
