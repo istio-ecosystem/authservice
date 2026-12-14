@@ -149,23 +149,14 @@ func (p *tlsConfigPool) LoadTLSConfig(config TLSConfig) (*tls.Config, error) {
 	p.mu.Lock()
 	p.configs[id] = tlsConfig
 	p.mu.Unlock()
-	return tlsConfig, nil
+	// Return a clone so callers never share the pooled instance
+	return tlsConfig.Clone(), nil
 }
 
 func (p *tlsConfigPool) updateCA(id string, caPem []byte) {
 	log := p.log.With("id", id)
 
-	// Load the TLS config
-	p.mu.Lock()
-	tlsConfig, ok := p.configs[id]
-	if !ok {
-		log.Error("couldn't update TLS config", errors.New("config not found"))
-		p.mu.Unlock()
-		return
-	}
-	p.mu.Unlock()
-
-	// Add the loaded CA to the TLS config
+	// Build the new cert pool before taking the lock
 	certPool, err := x509.SystemCertPool()
 	if err != nil {
 		log.Error("error creating system cert pool", err)
@@ -177,13 +168,21 @@ func (p *tlsConfigPool) updateCA(id string, caPem []byte) {
 		return
 	}
 
-	// Update the TLS config
-	tlsConfig.RootCAs = certPool
-	log.Info("updated TLS config with new trusted certificate authority")
-
 	p.mu.Lock()
-	p.configs[id] = tlsConfig
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+
+	tlsConfig, ok := p.configs[id]
+	if !ok {
+		log.Error("couldn't update TLS config", errors.New("config not found"))
+		return
+	}
+
+	// Never mutate a config that may have been handed out or is being cloned concurrently.
+	// Store an updated copy instead.
+	updated := tlsConfig.Clone()
+	updated.RootCAs = certPool
+	p.configs[id] = updated
+	log.Info("updated TLS config with new trusted certificate authority")
 }
 
 // tlsConfigEncoder is the internal representation of a TLSConfig.
