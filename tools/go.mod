@@ -1,6 +1,6 @@
 module github.com/istio-ecosystem/authservice/tools
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	github.com/apache/skywalking-eyes/cmd/license-eye

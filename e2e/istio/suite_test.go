@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	istioHelmRepo = "https://istio-release.storage.googleapis.com/charts"
+	istioHelmRepo = "https://blob.istio.io/istio-release/charts"
 	istiodConfig  = "cluster/istiod-config.yaml"
 	istioGwConfig = "cluster/istiogw-config.yaml"
 	manifestsDir  = "cluster/manifests"
