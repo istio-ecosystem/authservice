@@ -94,6 +94,7 @@ type jwksEntry struct {
 	keys    jwk.Set
 	err     error
 	expires time.Time
+	stale   *jwksEntry // Last successful result, guarded by cacheMu.
 }
 
 // Get the JWKS for the given OIDC configuration
@@ -145,11 +146,16 @@ func (j *DefaultJWKSProvider) lookup(key jwksCacheKey, config *oidcv1.OIDCConfig
 	j.cacheMu.Lock()
 	defer j.cacheMu.Unlock()
 
+	now := j.clock.Now()
 	prev := j.cache[key]
 	if prev != nil {
+		// A failed refresh must not extend the original grace period.
+		if prev.stale != nil && now.Before(prev.stale.expires.Add(key.interval)) {
+			return prev.stale, nil
+		}
 		select {
 		case <-prev.ready:
-			if j.clock.Now().Before(prev.expires) {
+			if now.Before(prev.expires) {
 				return prev, nil
 			}
 		default:
@@ -159,7 +165,10 @@ func (j *DefaultJWKSProvider) lookup(key jwksCacheKey, config *oidcv1.OIDCConfig
 
 	entry := &jwksEntry{ready: make(chan struct{})}
 	if prev != nil {
-		entry.client, entry.keys = prev.client, prev.keys
+		entry.client = prev.client
+		if prev.keys != nil && now.Before(prev.expires.Add(key.interval)) {
+			entry.stale = prev
+		}
 	} else {
 		client, err := inthttp.NewHTTPClient(config, j.tlsPool, internal.Logger(internal.IDP))
 		if err != nil {
@@ -169,26 +178,31 @@ func (j *DefaultJWKSProvider) lookup(key jwksCacheKey, config *oidcv1.OIDCConfig
 	}
 	j.cache[key] = entry
 	go j.refresh(key, entry)
+	if entry.stale != nil {
+		return entry.stale, nil
+	}
 	return entry, nil
 }
 
 func (j *DefaultJWKSProvider) refresh(key jwksCacheKey, entry *jwksEntry) {
-	defer close(entry.ready)
 	keys, err := fetchJWKS(j.serviceContext, entry.client, key.uri)
-	if err == nil {
-		entry.keys = keys
-	} else if entry.keys == nil {
-		entry.err = fmt.Errorf("%w: %w", ErrJWKSFetch, err)
-		return
-	} else {
-		// Retain the last successful set and retry on demand after the interval.
+	if err != nil && entry.stale != nil {
 		log := j.log.With("operation", "jwks_refresh")
 		if endpoint, parseErr := url.Parse(key.uri); parseErr == nil {
 			log = log.With("dependency", endpoint.Host)
 		}
 		_ = internal.LogRequestError(j.serviceContext, log, "JWKS refresh failed", err)
 	}
-	entry.expires = j.clock.Now().Add(key.interval)
+	j.cacheMu.Lock()
+	defer j.cacheMu.Unlock()
+	if err != nil {
+		entry.err = fmt.Errorf("%w: %w", ErrJWKSFetch, err)
+	} else {
+		entry.stale = nil
+		entry.keys = keys
+		entry.expires = j.clock.Now().Add(key.interval)
+	}
+	close(entry.ready)
 }
 
 // A shared fetch can outlive an individual caller, but stops with the service.

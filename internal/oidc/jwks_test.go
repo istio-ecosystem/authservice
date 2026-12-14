@@ -252,15 +252,16 @@ func TestDynamicJWKSProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("failed refresh retains cached keys until the next interval", func(t *testing.T) {
+	t.Run("failed refresh does not extend the stale window", func(t *testing.T) {
 		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			switch calls.Add(1) {
 			case 1:
 				_ = json.NewEncoder(w).Encode(jwks)
 				return
-			case 2:
+			case 2, 3:
 				w.WriteHeader(http.StatusInternalServerError)
+				return
 			}
 			_, _ = w.Write([]byte(`{"keys":[]}`))
 		}))
@@ -278,19 +279,84 @@ func TestDynamicJWKSProvider(t *testing.T) {
 		}{
 			{0, 1, 1},
 			{19 * time.Minute, 1, 1},
-			{20 * time.Minute, 2, 1},
-			{21 * time.Minute, 2, 1},
-			{40 * time.Minute, 3, 0},
+			{25 * time.Minute, 2, 1},
+			{39 * time.Minute, 2, 1},
 		} {
 			now = time.Unix(0, 0).Add(tc.elapsed)
 			keys, err := cache.Get(t.Context(), config)
 			require.NoError(t, err)
+			// Wait for the asynchronous attempt before advancing the clock.
+			for _, entry := range cache.cache {
+				<-entry.ready
+			}
 			require.Equal(t, tc.requests, calls.Load(), tc.elapsed)
 			require.Equal(t, tc.keys, keys.Len(), tc.elapsed)
 		}
+		now = time.Unix(0, 0).Add(40 * time.Minute)
+		_, err := cache.Get(t.Context(), config)
+		require.ErrorIs(t, err, ErrJWKSFetch)
+		require.Equal(t, int32(3), calls.Load())
+		keys, err := cache.Get(t.Context(), config)
+		require.NoError(t, err)
+		require.Zero(t, keys.Len())
+		require.Equal(t, int32(4), calls.Load())
 	})
 
-	t.Run("cache refresh", func(t *testing.T) {
+	t.Run("shared refresh serves stale keys only until the bound", func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{})
+		blocked, release := context.WithCancel(t.Context())
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			switch calls.Add(1) {
+			case 1:
+				_ = json.NewEncoder(w).Encode(jwks)
+				return
+			case 2:
+				close(started)
+				<-blocked.Done()
+			}
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		}))
+		defer server.Close()
+		defer release()
+		config := &oidcv1.OIDCConfig{JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
+			JwksFetcher: &oidcv1.OIDCConfig_JwksFetcherConfig{JwksUri: server.URL},
+		}}
+		cache := newCache(t)
+		var elapsed atomic.Int64
+		cache.clock.NowFn = func() time.Time { return time.Unix(0, elapsed.Load()) }
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		initial, err := cache.Get(ctx, config)
+		require.NoError(t, err)
+		elapsed.Store(int64(DefaultFetchInterval))
+		stale, err := cache.Get(ctx, config)
+		require.NoError(t, err)
+		require.Same(t, initial, stale)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("refresh did not start")
+		}
+		elapsed.Store(int64(2*DefaultFetchInterval - time.Nanosecond))
+		stale, err = cache.Get(ctx, config)
+		require.NoError(t, err)
+		require.Same(t, initial, stale)
+		elapsed.Store(int64(2 * DefaultFetchInterval))
+		// At the bound, lookup must select the still-pending fetch, not the old keys.
+		for key, pending := range cache.cache {
+			entry, err := cache.lookup(key, config)
+			require.NoError(t, err)
+			require.Same(t, pending, entry)
+		}
+		release()
+		fresh, err := cache.Get(ctx, config)
+		require.NoError(t, err)
+		require.Zero(t, fresh.Len())
+		require.Equal(t, int32(2), calls.Load())
+	})
+
+	t.Run("cache refresh after long idle", func(t *testing.T) {
 		server := newTestServer(t, jwks)
 		config := &oidcv1.OIDCConfig{
 			JwksConfig: &oidcv1.OIDCConfig_JwksFetcher{
@@ -301,6 +367,8 @@ func TestDynamicJWKSProvider(t *testing.T) {
 			},
 		}
 		cache := newCache(t)
+		now := time.Unix(0, 0)
+		cache.clock.NowFn = func() time.Time { return now }
 
 		keys, err := cache.Get(t.Context(), config)
 		require.NoError(t, err)
@@ -308,9 +376,8 @@ func TestDynamicJWKSProvider(t *testing.T) {
 		require.NoError(t, jwks.RemoveKey(pub))
 
 		// Expiration alone must not trigger an HTTP request.
-		require.Never(t, func() bool {
-			return atomic.LoadInt32(server.requestCount) != 1
-		}, 2200*time.Millisecond, 50*time.Millisecond)
+		now = now.Add(3 * time.Second)
+		require.Equal(t, int32(1), atomic.LoadInt32(server.requestCount))
 
 		results := make(chan error, 10)
 		for range cap(results) {

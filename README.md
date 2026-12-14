@@ -67,15 +67,15 @@ Keep Envoy's ext_authz timeout appropriate for your deployment; a shorter Envoy
 deadline cancels discovery and token requests. Authentication failure policy is
 unchanged.
 
-Authservice fetches JWKS when it first needs keys to validate a token. The first
-validation after the cache expires waits for a refresh. Concurrent requests share
-the same fetch, which stops when the service shuts down. Idle instances send no
-JWKS requests. Set `jwks_fetcher.periodic_fetch_interval_sec` to change the cache
-lifetime. Zero or an omitted value uses the 20-minute default.
+Authservice fetches JWKS when it first needs keys to validate a token. Set
+`jwks_fetcher.periodic_fetch_interval_sec` to change the cache lifetime. Zero or
+an omitted value uses the 20-minute default. Idle instances send no JWKS requests.
 
-If a refresh fails, Authservice keeps the last successful key set and retries
-on the first validation after another interval. If no keys have been cached,
-the lookup fails and the next validation retries.
+The first validation after expiry starts a refresh. Concurrent validations share
+that fetch, which stops when the service shuts down. Validations can use the
+previous keys for one extra interval after expiry, even if the refresh fails.
+After that, or when no keys are cached, validations wait for a fetch. If it
+fails, the lookup fails and the next validation retries.
 
 ## Contributing
 
