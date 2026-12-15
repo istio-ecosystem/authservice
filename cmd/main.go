@@ -35,7 +35,7 @@ func main() {
 		logging     = internal.NewLogSystem(log.New(), &configFile.Config)
 		fileWatcher = &watch.FileWatcherService{}
 		tlsPool     = http.NewTLSConfigPool(fileWatcher)
-		jwks        = oidc.NewJWKSProvider(&configFile.Config, tlsPool)
+		jwks        = oidc.NewJWKSProvider(tlsPool)
 		sessions    = oidc.NewSessionStoreFactory(&configFile.Config, fileWatcher)
 		envoyAuthz  = server.NewExtAuthZFilter(&configFile.Config, tlsPool, jwks, sessions)
 		authzServer = server.New(&configFile.Config, envoyAuthz.Register)

@@ -72,7 +72,7 @@ via the standard authorization code grant flow from an OIDC Provider.
 | token_uri | [string](#string) |  | The OIDC Provider's [token endpoint](https://openid.net/specs/openid-connect-core-1_0.html#TokenEndpoint). Required if `configuration_uri` is not set. |
 | callback_uri | [string](#string) |  | This value will be used as the `redirect_uri` param of the authorization code grant [Authentication Request](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest). This URL must be one of the Redirection URI values for the Client pre-registered at the OIDC provider. Note: The Istio gateway's VirtualService must be prepared to ensure that this URL will get routed to the service so that the Authservice can intercept the request and handle it (see [example](https://github.com/istio-ecosystem/authservice/blob/master/bookinfo-example/config/bookinfo-gateway.yaml)). Required. |
 | jwks | [string](#string) |  | The JSON JWKS response from the OIDC provider’s `jwks_uri` URI which can be found in the OIDC provider's [configuration response](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationResponse). Note that this JSON value must be escaped when embedded in a json configmap (see [example](https://github.com/istio-ecosystem/authservice/blob/master/bookinfo-example/config/authservice-configmap-template.yaml)). Used during token verification. |
-| jwks_fetcher | [OIDCConfig.JwksFetcherConfig](#authservice-config-v1-oidc-OIDCConfig-JwksFetcherConfig) |  | Configuration to allow JWKs to be retrieved and updated asynchronously at regular intervals. |
+| jwks_fetcher | [OIDCConfig.JwksFetcherConfig](#authservice-config-v1-oidc-OIDCConfig-JwksFetcherConfig) |  | Fetch and cache JWKs on demand for JWT validation. |
 | client_authentication_method | [string](#string) |  | Available [Client Authentication](https://openid.net/specs/openid-connect-core-1_0.html#ClientAuthentication) methods. * `client_secret_basic` - Clients authenticate using the HTTP Basic authentication scheme. * `client_secret_post` - Clients authenticate by including the Client Credentials in the request body. * `client_secret_jwt` - Clients create a JWT using an HMAC SHA algorithm, such as HMAC SHA-256 (not implemented). * `private_key_jwt` - Clients that have registered a public key sign a JWT using that key (not implemented). * `none` - The Client does not authenticate itself at the Token Endpoint, either because it uses only the Implicit Flow (and so does not use the Token Endpoint) or because it is a Public Client with no Client Secret or other authentication mechanism (not implemented). If not set, it defaults to `client_secret_basic`. |
 | client_id | [string](#string) |  | The OIDC client ID assigned to the filter to be used in the [Authentication Request](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest). Required. The client ID is used to authenticate to the Token endpoint using HTTP Basic Auth and it must not contain a colon (":") character. |
 | client_secret | [string](#string) |  | The OIDC client secret assigned to the filter to be used in the [Authentication Request](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest). This field keeps the client secret in plain text. Recommend to use `client_secret_ref` instead when running in a Kubernetes cluster. |
@@ -119,14 +119,14 @@ via the standard authorization code grant flow from an OIDC Provider.
 <a name="authservice-config-v1-oidc-OIDCConfig-JwksFetcherConfig"></a>
 
 ### OIDCConfig.JwksFetcherConfig
-This message defines a setting to allow asynchronous retrieval and update of the JWK for
-JWT validation at regular intervals.
+Keys are fetched on the first JWT validation and refreshed on the first
+validation after the cache expires.
 
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | jwks_uri | [string](#string) |  | Request URI that has the JWKs. Required if `configuration_uri` is not set. |
-| periodic_fetch_interval_sec | [uint32](#uint32) |  | Request interval to check whether new JWKs are available. If not specified, default to 1200 seconds, 20min. Optional. |
+| periodic_fetch_interval_sec | [uint32](#uint32) |  | Cache lifetime in seconds (default 1200). The first request that needs keys after expiry refreshes them. No requests are sent while idle. Optional. |
 | skip_verify_peer_cert | [google.protobuf.Value](#google-protobuf-Value) |  | **Deprecated.** If set to true, the verification of the destination certificate will be skipped when making a request to the JWKs URI. This option is useful when you want to use a self-signed certificate for testing purposes, but basically should not be set to true in any other cases. Optional. Deprecated: Use the one from the OIDCConfig instead. |
 
 

@@ -819,7 +819,7 @@ type OIDCConfig_Jwks struct {
 }
 
 type OIDCConfig_JwksFetcher struct {
-	// Configuration to allow JWKs to be retrieved and updated asynchronously at regular intervals.
+	// Fetch and cache JWKs on demand for JWT validation.
 	JwksFetcher *OIDCConfig_JwksFetcherConfig `protobuf:"bytes,17,opt,name=jwks_fetcher,json=jwksFetcher,proto3,oneof"`
 }
 
@@ -1056,8 +1056,8 @@ func (*RedisConfig_TLSConfig_ClientKeyPem) isRedisConfig_TLSConfig_ClientKey() {
 
 func (*RedisConfig_TLSConfig_ClientKeyFile) isRedisConfig_TLSConfig_ClientKey() {}
 
-// This message defines a setting to allow asynchronous retrieval and update of the JWK for
-// JWT validation at regular intervals.
+// Keys are fetched on the first JWT validation and refreshed on the first
+// validation after the cache expires.
 type OIDCConfig_JwksFetcherConfig struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -1066,8 +1066,8 @@ type OIDCConfig_JwksFetcherConfig struct {
 	// Request URI that has the JWKs.
 	// Required if `configuration_uri` is not set.
 	JwksUri string `protobuf:"bytes,1,opt,name=jwks_uri,json=jwksUri,proto3" json:"jwks_uri,omitempty"`
-	// Request interval to check whether new JWKs are available. If not specified,
-	// default to 1200 seconds, 20min.
+	// Cache lifetime in seconds (default 1200). The first request that needs keys
+	// after expiry refreshes them. No requests are sent while idle.
 	// Optional.
 	PeriodicFetchIntervalSec uint32 `protobuf:"varint,2,opt,name=periodic_fetch_interval_sec,json=periodicFetchIntervalSec,proto3" json:"periodic_fetch_interval_sec,omitempty"`
 	// If set to true, the verification of the destination certificate will be skipped when

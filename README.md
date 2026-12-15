@@ -65,7 +65,17 @@ Omitting the field in an `oidc_override` inherits the value from
 Discovery and token calls also honor the caller's earlier deadline or cancellation.
 Keep Envoy's ext_authz timeout appropriate for your deployment; a shorter Envoy
 deadline cancels discovery and token requests. Authentication failure policy is
-unchanged. Background JWKS refresh remains tied to the service lifetime.
+unchanged.
+
+Authservice fetches JWKS when it first needs keys to validate a token. Set
+`jwks_fetcher.periodic_fetch_interval_sec` to change the cache lifetime. Zero or
+an omitted value uses the 20-minute default. Idle instances send no JWKS requests.
+
+The first validation after expiry starts a refresh. Concurrent validations share
+that fetch, which stops when the service shuts down. Validations can use the
+previous keys for one extra interval after expiry, even if the refresh fails.
+After that, or when no keys are cached, validations wait for a fetch. If it
+fails, the lookup fails and the next validation retries.
 
 ## Contributing
 
