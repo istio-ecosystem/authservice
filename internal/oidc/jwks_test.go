@@ -345,8 +345,8 @@ func TestDynamicJWKSProvider(t *testing.T) {
 		elapsed.Store(int64(2 * DefaultFetchInterval))
 		// At the bound, lookup must select the still-pending fetch, not the old keys.
 		for key, pending := range cache.cache {
-			entry, err := cache.lookup(key, config)
-			require.NoError(t, err)
+			entry, lookupErr := cache.lookup(key, config)
+			require.NoError(t, lookupErr)
 			require.Same(t, pending, entry)
 		}
 		release()
